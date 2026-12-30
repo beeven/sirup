@@ -3,9 +3,15 @@
 //! Top-level clap parser and subcommand dispatcher, resolving the account
 //! a command runs against before it opens anything.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
 
 use anyhow::{Result, bail};
+use log::warn;
+use pimalaya_cli::error::ErrorReport;
 use clap::{CommandFactory, Parser, Subcommand};
 use pimalaya_cli::{
     clap::{
@@ -111,6 +117,17 @@ pub struct StartCommand {
     /// which is what a per-protocol service unit wants.
     #[arg(value_name = "PROTOCOL")]
     pub protocols: Vec<Protocol>,
+    /// Sleep this many seconds and re-open the whole run in place after
+    /// a failure, instead of exiting for an external supervisor to
+    /// restart.
+    ///
+    /// `0` (the default) keeps the upstream behaviour: the process
+    /// exits on the first failure. A positive value turns the daemon
+    /// into its own supervisor, re-resolving the configuration and the
+    /// credentials on every pass, which is what a container without a
+    /// restart policy wants.
+    #[arg(long = "restart-backoff", value_name = "SECONDS", default_value = "0")]
+    pub restart_backoff: u64,
 }
 
 /// Start a basic REPL against one of the account's pre-authenticated
@@ -141,27 +158,24 @@ impl Command {
     ) -> Result<()> {
         match self {
             Self::Start(cmd) => {
-                let (config, name, account) = resolve_account(config_paths, account_name)?;
-                let protocols = select_protocols(&account, &name, &cmd.protocols)?;
+                let backoff = Duration::from_secs(cmd.restart_backoff);
 
-                // NOTE: one resolver for the whole account, so a
-                // credential command both blocks name is spawned once
-                // rather than once per block. It holds the plaintext, so
-                // it is dropped as soon as every session is open.
-                let mut secrets = SecretResolver::new();
-                let mut upstreams = Vec::with_capacity(protocols.len());
-
-                for protocol in protocols {
-                    let server = account.server(protocol).expect("selected block exists");
-                    let sock_path = sock_path(&config, &name, protocol, server);
-                    let connection = server.resolve_connection(protocol, &mut secrets)?;
-
-                    upstreams.push(session::open(protocol, sock_path, connection)?);
+                loop {
+                    match start_once(config_paths, account_name, &cmd.protocols) {
+                        Ok(()) => return Ok(()),
+                        Err(err) if backoff.is_zero() => return Err(err),
+                        Err(err) => {
+                            // NOTE: the failure is reported, then the
+                            // whole run re-opened from scratch: the
+                            // configuration and the credential commands
+                            // are resolved again on every pass, so a
+                            // secret rotated overnight is picked up.
+                            ErrorReport::eval(printer, Err(err));
+                            warn!("restarting in {} s", cmd.restart_backoff);
+                            thread::sleep(backoff);
+                        }
+                    }
                 }
-
-                drop(secrets);
-
-                session::serve(upstreams)
             }
 
             Self::Repl(cmd) => {
@@ -177,6 +191,35 @@ impl Command {
             Self::JsonSchema(cmd) => cmd.execute(printer, json_schema::registry()),
         }
     }
+}
+
+/// Opens every protocol of the account and serves them until one fails.
+fn start_once(
+    config_paths: &[PathBuf],
+    account_name: Option<&str>,
+    protocols_asked: &[Protocol],
+) -> Result<()> {
+    let (config, name, account) = resolve_account(config_paths, account_name)?;
+    let protocols = select_protocols(&account, &name, protocols_asked)?;
+
+    // NOTE: one resolver for the whole account, so a
+    // credential command both blocks name is spawned once
+    // rather than once per block. It holds the plaintext, so
+    // it is dropped as soon as every session is open.
+    let mut secrets = SecretResolver::new();
+    let mut upstreams = Vec::with_capacity(protocols.len());
+
+    for protocol in protocols {
+        let server = account.server(protocol).expect("selected block exists");
+        let sock_path = sock_path(&config, &name, protocol, server);
+        let connection = server.resolve_connection(protocol, &mut secrets)?;
+
+        upstreams.push(session::open(protocol, sock_path, connection)?);
+    }
+
+    drop(secrets);
+
+    session::serve(upstreams)
 }
 
 /// The socket one protocol of an account is served on: the block's own

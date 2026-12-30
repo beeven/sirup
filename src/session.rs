@@ -32,7 +32,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{config::Connection, protocol::Protocol};
+use crate::{
+    config::{Connection, Relogin},
+    protocol::Protocol,
+};
 use anyhow::{Result, bail};
 #[cfg(feature = "imap")]
 use io_imap::{
@@ -356,23 +359,55 @@ fn connect(protocol: Protocol, connection: Connection) -> Result<Session> {
     })
 }
 
-/// One protocol of an account, authenticated and waiting to be served.
+/// One protocol of an account: where it is, how to authenticate it, and
+/// either the session already open or the lazy configuration releasing
+/// it after every client disconnects.
 pub struct Upstream {
     protocol: Protocol,
     sock_path: PathBuf,
-    session: Session,
+    /// Everything reopening the session needs, kept for in-process
+    /// recovery and lazy reconnects.
+    connection: Connection,
+    /// The authenticated session, `None` in lazy mode before the first
+    /// client connects or after the release window expired.
+    session: Option<Session>,
+    /// Release the session this long after the last client disconnects.
+    idle_exit: Option<Duration>,
+    /// In-process re-authentication tuning.
+    relogin: Relogin,
 }
 
-/// Opens and authenticates one upstream, without binding anything.
+/// Opens one upstream, authenticating it upfront unless the connection
+/// carries `idle-exit`.
 ///
 /// Opening is separate from serving so a `start` covering several
 /// protocols can open them one at a time, reporting on each, and reach
 /// [`serve`] with either every session up or none: a failure here leaves
 /// no socket bound behind it.
+///
+/// A lazy connection skips the upfront authentication entirely: the
+/// session is opened when the first client connects instead, so a server
+/// refusing logins at startup no longer keeps the daemon from binding
+/// its socket.
 pub fn open(protocol: Protocol, sock_path: PathBuf, connection: Connection) -> Result<Upstream> {
+    let idle_exit = connection.idle_exit;
+
+    if idle_exit.is_some() {
+        info!("{protocol} lazy session, authenticating on client connect");
+
+        return Ok(Upstream {
+            protocol,
+            sock_path,
+            connection,
+            session: None,
+            idle_exit,
+            relogin: connection.relogin,
+        });
+    }
+
     let spinner = Spinner::start(format!("Opening the {protocol} session"));
 
-    let session = match connect(protocol, connection) {
+    let session = match connect(protocol, connection.clone()) {
         Ok(session) => session,
         Err(err) => {
             spinner.failure(format!("Cannot open the {protocol} session"));
@@ -385,7 +420,10 @@ pub fn open(protocol: Protocol, sock_path: PathBuf, connection: Connection) -> R
     Ok(Upstream {
         protocol,
         sock_path,
-        session,
+        connection,
+        session: Some(session),
+        idle_exit: None,
+        relogin: connection.relogin,
     })
 }
 
@@ -539,8 +577,19 @@ fn bind(sock_path: &Path) -> Result<UnixListener> {
 /// protocol greeting with a pre-authenticated one and proxies bytes,
 /// keeping the session warm with a NOOP while idle.
 ///
-/// It returns when the upstream fails or when `running` is cleared,
-/// which is how a sibling protocol's failure ends this one too.
+/// Three resilience layers sit around the proxy loop, each optional:
+///
+/// - a lazy session (`idle-exit`) starts unauthenticated and opens the
+///   upstream when the first client connects;
+/// - a dead upstream is re-authenticated in place (`relogin-*`, IMAP),
+///   so a dropped connection recovers in seconds instead of ending the
+///   run and waiting for the supervisor;
+/// - an idle session is released after `idle-exit` seconds with no
+///   client, freeing the server-side session until the next client.
+///
+/// It returns when the upstream fails beyond in-process recovery or
+/// when `running` is cleared, which is how a sibling protocol's failure
+/// ends this one too.
 fn serve_one(mut upstream: Upstream, listener: UnixListener, running: &AtomicBool) -> Result<()> {
     // NOTE: NOOP cadence sits under both the IMAP 30 min server-side
     // minimum (RFC 3501 §5.4) and the SMTP 5 min receiver timeout (RFC
@@ -550,21 +599,95 @@ fn serve_one(mut upstream: Upstream, listener: UnixListener, running: &AtomicBoo
     const ACCEPT_POLL: Duration = Duration::from_millis(200);
 
     let protocol = upstream.protocol;
-    let conn = &mut upstream.session;
+    let idle_exit = upstream.idle_exit;
+    let relogin = upstream.relogin;
     let mut last_keepalive = Instant::now();
+    // When the session was released by the idle window, or last
+    // re-authenticated in place: a release makes the next client pay for
+    // a fresh login, a re-authentication opens the settle window.
+    let mut released_at: Option<Instant> = None;
+    let mut settled_at: Option<Instant> = None;
 
     while running.load(Ordering::Relaxed) {
+        // NOTE: a released session re-authenticates on the next client
+        // rather than eagerly, so a server that went away overnight
+        // costs one failed client connect, not a dead daemon.
+        if upstream.session.is_none() && released_at.is_some() {
+            match connect(protocol, upstream.connection.clone()) {
+                Ok(session) => {
+                    info!("{protocol} authenticated on client connect");
+                    upstream.session = Some(session);
+                    released_at = None;
+                }
+                Err(err) => {
+                    warn!("{protocol} lazy reconnect failed: {err}");
+                    thread::sleep(ACCEPT_POLL);
+                    continue;
+                }
+            }
+        }
+
         let (mut client, _) = match listener.accept() {
             Ok(pair) => pair,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
-                    conn.set_read_timeout(Some(KEEPALIVE_TIMEOUT))?;
-                    if let Err(err) = conn.noop() {
-                        warn!("{protocol} keepalive NOOP failed: {err}");
-                        bail!(err);
+                if let Some(session) = upstream.session.as_mut() {
+                    // NOTE: a released session is kept warm until the
+                    // window expires, then dropped; real client traffic
+                    // below resets both timers.
+                    if let Some(window) = idle_exit {
+                        if released_at.is_none() {
+                            released_at = Some(Instant::now());
+                        }
+
+                        if released_at.map(|t| t.elapsed() >= window).unwrap_or(false) {
+                            info!("{protocol} idle session released");
+                            upstream.session = None;
+                            last_keepalive = Instant::now();
+                            thread::sleep(ACCEPT_POLL);
+                            continue;
+                        }
                     }
-                    last_keepalive = Instant::now();
+
+                    if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
+                        session.set_read_timeout(Some(KEEPALIVE_TIMEOUT))?;
+
+                        if let Err(err) = session.noop() {
+                            warn!("{protocol} keepalive NOOP failed: {err}");
+
+                            // NOTE: in-process recovery replaces the
+                            // bail-and-wait-for-supervisor path where
+                            // the config allows it: the dead TCP is
+                            // dropped and a fresh session authenticated
+                            // in place, seconds instead of minutes.
+                            let mut recovered = false;
+
+                            if relogin.enabled() {
+                                let in_settle = settled_at
+                                    .map(|t| t.elapsed() < relogin.settle)
+                                    .unwrap_or(false);
+
+                                if in_settle {
+                                    warn!("{protocol} died again inside the settle window, handing over to the supervisor");
+                                } else {
+                                    match recover(&mut upstream, &relogin) {
+                                        Ok(()) => {
+                                            info!("{protocol} re-authenticated in place");
+                                            settled_at = Some(Instant::now());
+                                            last_keepalive = Instant::now();
+                                            recovered = true;
+                                        }
+                                        Err(err) => warn!("{protocol} in-place recovery failed: {err}"),
+                                    }
+                                }
+                            }
+
+                            if !recovered {
+                                bail!(err);
+                            }
+                        }
+                    }
                 }
+
                 thread::sleep(ACCEPT_POLL);
                 continue;
             }
@@ -573,7 +696,28 @@ fn serve_one(mut upstream: Upstream, listener: UnixListener, running: &AtomicBoo
 
         info!("{protocol} client connected");
 
-        match &conn {
+        // NOTE: a lazy upstream authenticates here, at the first client,
+        // rather than at daemon start.
+        if upstream.session.is_none() {
+            match connect(protocol, upstream.connection.clone()) {
+                Ok(session) => {
+                    info!("{protocol} authenticated on client connect");
+                    upstream.session = Some(session);
+                }
+                Err(err) => {
+                    warn!("{protocol} cannot authenticate for the client: {err}");
+                    let _ = client.write_all(b"* BYE cannot reach the upstream\r\n");
+                    let _ = client.flush();
+                    continue;
+                }
+            }
+
+            released_at = None;
+        }
+
+        let conn = upstream.session.as_mut().expect("session opened above");
+
+        match &*conn {
             #[cfg(feature = "imap")]
             Session::Imap { capability, .. } => {
                 let capability = Vec1::unvalidated(capability.clone());
@@ -611,11 +755,47 @@ fn serve_one(mut upstream: Upstream, listener: UnixListener, running: &AtomicBoo
         }
 
         // NOTE: real client traffic counts as keepalive, resetting the
-        // idle NOOP timer.
+        // idle NOOP timer and any pending release.
         last_keepalive = Instant::now();
+        released_at = None;
     }
 
     Ok(())
+}
+
+/// Drops the dead session and authenticates a fresh one in its place,
+/// waiting `relogin.backoff` between attempts and giving up after
+/// `relogin.attempts`.
+#[cfg(feature = "imap")]
+fn recover(upstream: &mut Upstream, relogin: &Relogin) -> Result<()> {
+    for attempt in 1..=relogin.attempts {
+        upstream.session = None;
+        thread::sleep(relogin.backoff);
+
+        match connect(upstream.protocol, upstream.connection.clone()) {
+            Ok(session) => {
+                upstream.session = Some(session);
+                return Ok(());
+            }
+            Err(err) => {
+                warn!(
+                    "{} relogin attempt {}/{} failed: {err}",
+                    upstream.protocol,
+                    attempt,
+                    relogin.attempts,
+                );
+            }
+        }
+    }
+
+    bail!("in-place recovery exhausted")
+}
+
+/// Non-IMAP protocols have no in-place recovery: the failure goes to
+/// the supervisor as before.
+#[cfg(not(feature = "imap"))]
+fn recover(_upstream: &mut Upstream, _relogin: &Relogin) -> Result<()> {
+    bail!("in-place recovery is only implemented for IMAP")
 }
 
 /// Relays bytes both ways between the client socket and the upstream

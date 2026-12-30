@@ -13,7 +13,9 @@
 //! Every path field is shell-expanded as it is deserialized, so no call
 //! site can read one as written and no new field can forget to expand.
 
-use std::{collections::HashMap, env::temp_dir, fs, path::PathBuf};
+use std::{
+    collections::HashMap, env::temp_dir, fs, path::PathBuf, time::Duration,
+};
 
 use anyhow::{Result, bail};
 use io_sasl::{
@@ -178,6 +180,50 @@ pub struct ServerConfig {
     /// The SASL mechanism and its credentials. Omit to skip
     /// authentication entirely.
     pub sasl: Option<SaslConfig>,
+    /// Release the authenticated upstream session this many seconds after
+    /// the last client disconnects, then re-authenticate on the next one
+    /// that connects. `None` (field omitted) keeps the session open for
+    /// the lifetime of the daemon, the upstream behaviour.
+    ///
+    /// Lazy mode trades one login per idle window for not holding a
+    /// server-side session nobody is using: the daemon starts without
+    /// authenticating, authenticates when a client connects, keepalives
+    /// the session while a client holds it or within the release window,
+    /// and drops it once the window expires.
+    pub idle_exit: Option<u64>,
+    /// Seconds to wait before each in-process re-authentication attempt
+    /// after a dead upstream. `0` disables in-process recovery and hands
+    /// the failure to the supervisor. Defaults to 5.
+    #[cfg(feature = "imap")]
+    #[serde(default = "default_relogin_backoff")]
+    pub relogin_backoff: u64,
+    /// How many re-authentication attempts one recovery round makes
+    /// before handing the failure to the supervisor. `0` disables
+    /// in-process recovery. Defaults to 2.
+    #[cfg(feature = "imap")]
+    #[serde(default = "default_relogin_attempts")]
+    pub relogin_attempts: u64,
+    /// Seconds a successful in-process re-authentication protects the
+    /// session from further in-process recovery, a storm guard against
+    /// repeated logins when the upstream keeps dying. Defaults to 600.
+    #[cfg(feature = "imap")]
+    #[serde(default = "default_relogin_settle")]
+    pub relogin_settle: u64,
+}
+
+#[cfg(feature = "imap")]
+fn default_relogin_backoff() -> u64 {
+    5
+}
+
+#[cfg(feature = "imap")]
+fn default_relogin_attempts() -> u64 {
+    2
+}
+
+#[cfg(feature = "imap")]
+fn default_relogin_settle() -> u64 {
+    600
 }
 
 /// Everything opening one upstream session needs, resolved from a
@@ -197,6 +243,34 @@ pub struct Connection {
     pub allow_cleartext_auth: bool,
     /// The resolved SASL credentials, `None` to skip authentication.
     pub sasl: Option<Sasl>,
+    /// Release the session this many seconds after the last client
+    /// disconnects, `None` keeping it for the daemon's lifetime.
+    pub idle_exit: Option<Duration>,
+    /// In-process re-authentication tuning, read from an IMAP block.
+    #[cfg(feature = "imap")]
+    pub relogin: Relogin,
+}
+
+/// In-process re-authentication tuning for a dead upstream, read from
+/// an IMAP block's `relogin-*` keys.
+#[cfg(feature = "imap")]
+#[derive(Clone, Debug)]
+pub struct Relogin {
+    /// Seconds before each re-authentication attempt.
+    pub backoff: Duration,
+    /// Attempts one recovery round makes before giving up.
+    pub attempts: u64,
+    /// Seconds a successful re-authentication guards against further
+    /// in-process recovery.
+    pub settle: Duration,
+}
+
+#[cfg(feature = "imap")]
+impl Relogin {
+    /// Whether in-process recovery is enabled at all.
+    pub fn enabled(&self) -> bool {
+        self.attempts > 0
+    }
 }
 
 impl ServerConfig {
@@ -241,6 +315,13 @@ impl ServerConfig {
                 .unwrap_or_else(|| protocol.default_starttls(scheme)),
             #[cfg(feature = "sieve")]
             allow_cleartext_auth: self.allow_cleartext_auth,
+            idle_exit: self.idle_exit.map(Duration::from_secs),
+            #[cfg(feature = "imap")]
+            relogin: Relogin {
+                backoff: Duration::from_secs(self.relogin_backoff),
+                attempts: self.relogin_attempts,
+                settle: Duration::from_secs(self.relogin_settle),
+            },
             url,
             tls,
             sasl,
