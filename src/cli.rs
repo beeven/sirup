@@ -10,9 +10,9 @@ use std::{
 };
 
 use anyhow::{Result, bail};
+use clap::{CommandFactory, Parser, Subcommand};
 use log::warn;
 use pimalaya_cli::error::ErrorReport;
-use clap::{CommandFactory, Parser, Subcommand};
 use pimalaya_cli::{
     clap::{
         args::{AccountFlag, JsonFlag, LogFlags},
@@ -170,7 +170,7 @@ impl Command {
                             // configuration and the credential commands
                             // are resolved again on every pass, so a
                             // secret rotated overnight is picked up.
-                            ErrorReport::eval(printer, Err(err));
+                            ErrorReport::eval(printer, Err::<(), anyhow::Error>(err));
                             warn!("restarting in {} s", cmd.restart_backoff);
                             thread::sleep(backoff);
                         }

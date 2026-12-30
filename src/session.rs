@@ -390,7 +390,8 @@ pub struct Upstream {
 /// refusing logins at startup no longer keeps the daemon from binding
 /// its socket.
 pub fn open(protocol: Protocol, sock_path: PathBuf, connection: Connection) -> Result<Upstream> {
-    let idle_exit = connection.idle_exit;
+    let idle_exit = connection.idle_exit.clone();
+    let relogin = connection.relogin.clone();
 
     if idle_exit.is_some() {
         info!("{protocol} lazy session, authenticating on client connect");
@@ -401,7 +402,7 @@ pub fn open(protocol: Protocol, sock_path: PathBuf, connection: Connection) -> R
             connection,
             session: None,
             idle_exit,
-            relogin: connection.relogin,
+            relogin,
         });
     }
 
@@ -423,7 +424,7 @@ pub fn open(protocol: Protocol, sock_path: PathBuf, connection: Connection) -> R
         connection,
         session: Some(session),
         idle_exit: None,
-        relogin: connection.relogin,
+        relogin,
     })
 }
 
@@ -600,7 +601,6 @@ fn serve_one(mut upstream: Upstream, listener: UnixListener, running: &AtomicBoo
 
     let protocol = upstream.protocol;
     let idle_exit = upstream.idle_exit;
-    let relogin = upstream.relogin;
     let mut last_keepalive = Instant::now();
     // When the session was released by the idle window, or last
     // re-authenticated in place: a release makes the next client pay for
@@ -661,22 +661,27 @@ fn serve_one(mut upstream: Upstream, listener: UnixListener, running: &AtomicBoo
                             // in place, seconds instead of minutes.
                             let mut recovered = false;
 
-                            if relogin.enabled() {
+                            if upstream.relogin.enabled() {
+                                let relogin = &upstream.relogin;
                                 let in_settle = settled_at
                                     .map(|t| t.elapsed() < relogin.settle)
                                     .unwrap_or(false);
 
                                 if in_settle {
-                                    warn!("{protocol} died again inside the settle window, handing over to the supervisor");
+                                    warn!(
+                                        "{protocol} died again inside the settle window, handing over to the supervisor"
+                                    );
                                 } else {
-                                    match recover(&mut upstream, &relogin) {
+                                    match recover(&mut upstream) {
                                         Ok(()) => {
                                             info!("{protocol} re-authenticated in place");
                                             settled_at = Some(Instant::now());
                                             last_keepalive = Instant::now();
                                             recovered = true;
                                         }
-                                        Err(err) => warn!("{protocol} in-place recovery failed: {err}"),
+                                        Err(err) => {
+                                            warn!("{protocol} in-place recovery failed: {err}")
+                                        }
                                     }
                                 }
                             }
@@ -767,7 +772,9 @@ fn serve_one(mut upstream: Upstream, listener: UnixListener, running: &AtomicBoo
 /// waiting `relogin.backoff` between attempts and giving up after
 /// `relogin.attempts`.
 #[cfg(feature = "imap")]
-fn recover(upstream: &mut Upstream, relogin: &Relogin) -> Result<()> {
+fn recover(upstream: &mut Upstream) -> Result<()> {
+    let relogin = upstream.relogin.clone();
+
     for attempt in 1..=relogin.attempts {
         upstream.session = None;
         thread::sleep(relogin.backoff);
@@ -780,9 +787,7 @@ fn recover(upstream: &mut Upstream, relogin: &Relogin) -> Result<()> {
             Err(err) => {
                 warn!(
                     "{} relogin attempt {}/{} failed: {err}",
-                    upstream.protocol,
-                    attempt,
-                    relogin.attempts,
+                    upstream.protocol, attempt, relogin.attempts,
                 );
             }
         }
@@ -794,7 +799,7 @@ fn recover(upstream: &mut Upstream, relogin: &Relogin) -> Result<()> {
 /// Non-IMAP protocols have no in-place recovery: the failure goes to
 /// the supervisor as before.
 #[cfg(not(feature = "imap"))]
-fn recover(_upstream: &mut Upstream, _relogin: &Relogin) -> Result<()> {
+fn recover(_upstream: &mut Upstream) -> Result<()> {
     bail!("in-place recovery is only implemented for IMAP")
 }
 

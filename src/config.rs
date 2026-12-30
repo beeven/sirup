@@ -13,9 +13,7 @@
 //! Every path field is shell-expanded as it is deserialized, so no call
 //! site can read one as written and no new field can forget to expand.
 
-use std::{
-    collections::HashMap, env::temp_dir, fs, path::PathBuf, time::Duration,
-};
+use std::{collections::HashMap, env::temp_dir, fs, path::PathBuf, time::Duration};
 
 use anyhow::{Result, bail};
 use io_sasl::{
@@ -231,6 +229,7 @@ fn default_relogin_settle() -> u64 {
 ///
 /// A struct rather than the tuple it grew out of: five values threaded
 /// through two call sites read better named than positioned.
+#[derive(Clone)]
 pub struct Connection {
     /// The server URL, its scheme filled in when the block left it out.
     pub url: Url,
